@@ -1,0 +1,51 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # Oldest amc the package supports (required-amalgame in
+        # amalgame.toml) and the current one.
+        amc-tag: [v0.8.52, v0.8.95]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system deps
+        run: sudo apt-get install -y libgc-dev
+
+      - name: Download amc
+        run: |
+          TAG="${{ matrix.amc-tag }}"
+          VERSION="${TAG#v}"
+          curl -sSL -o amc.tar.gz \
+            "https://github.com/amalgame-lang/Amalgame/releases/download/${TAG}/amc-${VERSION}-linux-x86_64.tar.gz"
+          mkdir -p $RUNNER_TEMP/amc-install
+          tar -xzf amc.tar.gz -C $RUNNER_TEMP/amc-install --strip-components=1
+          echo "AMC=$RUNNER_TEMP/amc-install/bin/amc" >> $GITHUB_ENV
+
+      - name: Build package archive
+        run: |
+          "$AMC" --lib --quiet facade.am -o /tmp/Dnp3-facade
+          gcc -O2 -Wall -I"$RUNNER_TEMP/amc-install/share/amalgame/runtime" \
+              -I"./runtime" -c /tmp/Dnp3-facade.c -o /tmp/Dnp3-facade.o
+          mkdir -p build/linux-x86_64
+          ar rcs build/linux-x86_64/libamalgame-pkg-Dnp3.a /tmp/Dnp3-facade.o
+
+      - name: Run Amalgame smoke tests
+        run: bash ./tests/run_am_tests.sh "$AMC"
+
+      - name: DNP3 against opendnp3 (both ways)
+        run: |
+          sudo apt-get install -y cmake g++
+          git clone -q --depth 1 --branch 3.1.2 https://github.com/dnp3/opendnp3.git $HOME/ext/opendnp3
+          cmake -S $HOME/ext/opendnp3 -B $HOME/ext/opendnp3/build -DCMAKE_BUILD_TYPE=Release > /dev/null
+          cmake --build $HOME/ext/opendnp3/build -j4 --target opendnp3 > /dev/null
+          bash ./tests/interop.sh "$AMC"

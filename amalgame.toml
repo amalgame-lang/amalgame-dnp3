@@ -1,0 +1,54 @@
+# Package manifest — amalgame-dnp3
+#
+# DNP3 (IEEE 1815) for Amalgame : a master (link kept by a thread,
+# integrity and event polls, unsolicited responses, flags and time of
+# events, controls direct or select-before-operate) and an outstation
+# simulator for tests and demos.
+#
+# Written for Kairos (SCADA) but has no Kairos dependency.
+# Pure C over BSD sockets / Winsock, no opendnp3.
+
+[package]
+name              = "amalgame-dnp3"
+version           = "0.1.0"
+license           = "Apache-2.0"
+description       = "DNP3 (IEEE 1815) master and outstation simulator over TCP for Amalgame — Linux, macOS, Windows."
+authors           = ["Bastien Mouget"]
+required-amalgame = ">=0.8.52"
+schema-version    = 1
+
+[stdlib]
+class     = "Dnp3"
+header    = "runtime/Amalgame_Dnp3.h"
+namespace = "Amalgame.Dnp3"
+facade    = "facade.am"
+
+# pthread for the link threads, m for llround.
+# Winsock is loaded at runtime on Windows (see facade.am).
+libs      = ["pthread", "m"]
+
+[stdlib.functions]
+Connect              = { returns = "i64" }
+Close                = { returns = "void" }
+SetPolling           = { returns = "void" }
+IsUp                 = { returns = "code_bool" }
+LastError            = { returns = "code_string" }
+Integrity            = { returns = "i64" }
+Iin                  = { returns = "i64" }
+Value                = { returns = "double" }
+Flags                = { returns = "i64" }
+Age                  = { returns = "i64" }
+Time                 = { returns = "i64" }
+Points               = { returns = "code_string" }
+Command              = { returns = "i64" }
+CommandStatus        = { returns = "i64" }
+ServerStart          = { returns = "code_bool" }
+ServerLastError      = { returns = "code_string" }
+ServerSet            = { returns = "void" }
+ServerAddCommand     = { returns = "void" }
+ServerRefuse         = { returns = "void" }
+ServerGet            = { returns = "double" }
+ServerCommandCount   = { returns = "i64" }
+ServerPendingEvents  = { returns = "i64" }
+ServerRestartPending = { returns = "code_bool" }
+ServerTimeSet        = { returns = "code_bool" }

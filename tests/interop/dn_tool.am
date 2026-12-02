@@ -1,0 +1,159 @@
+// tests/interop/dn_tool.am — the package's side of tests/interop.sh.
+//
+//   dn_tool client PORT   the master against an opendnp3 outstation
+//   dn_tool server PORT   the outstation simulator, for an opendnp3 master
+
+namespace Dnp3Interop
+
+import Amalgame.Dnp3
+import Amalgame.String
+import Amalgame.Console
+
+@c {
+    #include <time.h>
+    #include <stdlib.h>
+}
+
+public class Program {
+    public static void Check(bool ok, string what) {
+        if (ok) { Console.WriteLine("[PASS] " + what) }
+        else    { Console.WriteLine("[FAIL] " + what) }
+    }
+
+    public static bool Near(a: float, b: float) {
+        let d: float = a - b
+        return d < 0.000001 && d > -0.000001
+    }
+
+    public static void Sleep(ms: int) {
+        @c { struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L}; nanosleep(&ts, 0); }
+    }
+
+    public static int Now() {
+        var t: int = 0
+        @c { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); t = (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
+        return t
+    }
+
+    public static bool WaitValue(h: int, type: int, index: int, v: float, ms: int) {
+        var waited: int = 0
+        while (waited < ms) {
+            if (Program.Near(Dnp3.Value(h, type, index), v)) { return true }
+            Program.Sleep(20)
+            waited = waited + 20
+        }
+        return Program.Near(Dnp3.Value(h, type, index), v)
+    }
+
+    public static void Client(port: int) {
+        let h: int = Dnp3.Connect("127.0.0.1", port, 10, 1, 2000)
+        let n: int = Dnp3.Integrity(h, 10000)
+        let e0: string = Dnp3.LastError(h)
+        Program.Check(Dnp3.IsUp(h) && n >= 614, "integrity poll of opendnp3 : " + String.FromInt(n) + " values " + e0)
+        Program.Check(Dnp3.Value(h, 30, 0) == -100000.0 && Dnp3.Flags(h, 30, 0) == 1, "g30v1 (int32 with flags) -100000")
+        Program.Check(Dnp3.Value(h, 30, 1) == -1234.0, "g30v2 (int16 with flags) -1234")
+        Program.Check(Dnp3.Value(h, 30, 2) == 3.5, "g30v5 (float with flags) 3.5")
+        Program.Check(Program.Near(Dnp3.Value(h, 30, 3), 12345.678901), "g30v6 (double with flags) 12345.678901")
+        Program.Check(Dnp3.Value(h, 30, 4) == 70000.0 && Dnp3.Flags(h, 30, 4) == 1, "g30v3 (int32, no flags : ONLINE assumed) 70000")
+        Program.Check(Dnp3.Value(h, 30, 5) == -5.0, "g30v4 (int16, no flags) -5")
+        Program.Check(Dnp3.Value(h, 30, 599) == 5990.0, "600 analog inputs : a response of more than one fragment, the last one read")
+        Program.Check(Dnp3.Flags(h, 30, 7) == 33, "flags of an over-range input (0x21)")
+        Program.Check(Dnp3.Value(h, 1, 0) == 1.0 && Dnp3.Value(h, 1, 1) == 0.0, "binary inputs (g1v2)")
+        Program.Check(Dnp3.Value(h, 3, 0) == 2.0, "double-bit input on (g3v2)")
+        Program.Check(Dnp3.Value(h, 10, 0) == 1.0 && Dnp3.Value(h, 10, 1) == 0.0, "binary output status (g10v2)")
+        Program.Check(Dnp3.Value(h, 20, 0) == 4000000000.0, "counter g20v1, unsigned 32 bits : 4000000000")
+        Program.Check(Dnp3.Value(h, 20, 1) == 65000.0, "counter g20v6 (16 bits, no flags) 65000")
+        Program.Check(Dnp3.Value(h, 21, 0) == 42.0, "frozen counter 42")
+        Program.Check(Dnp3.Value(h, 40, 0) == 240.0, "analog output status (g40v3) 240")
+
+        Program.Sleep(1500)
+        let iin: int = Dnp3.Iin(h)
+        Program.Check((iin & 32768) == 0, "restart bit (IIN1.7) cleared by the package : IIN " + String.FromInt(iin))
+        Program.Check((iin & 4096) == 0, "opendnp3's clock set by the package (IIN1.4 cleared)")
+
+        let c1: int = Dnp3.Command(h, 0, 1, 1.0, false)
+        Program.Check(c1 == 1, "latch on, direct operate : " + Dnp3.LastError(h))
+        let c2: int = Dnp3.Command(h, 0, 43, 245.5, true)
+        Program.Check(c2 == 1 && Program.WaitValue(h, 40, 0, 245.5, 3000), "analog output float, select-before-operate, read back (event g42v7) : " + Dnp3.LastError(h))
+        let c3: int = Dnp3.Command(h, 0, 41, 1000.0, false)
+        Program.Check(c3 == 1 && Program.WaitValue(h, 40, 0, 1000.0, 3000), "analog output int32, direct operate")
+        let c4: int = Dnp3.Command(h, 0, 42, -300.0, true)
+        Program.Check(c4 == 1 && Program.WaitValue(h, 40, 0, -300.0, 3000), "analog output int16, select-before-operate")
+        let c5: int = Dnp3.Command(h, 0, 44, 0.125, false)
+        Program.Check(c5 == 1 && Program.WaitValue(h, 40, 0, 0.125, 3000), "analog output double")
+        let c6: int = Dnp3.Command(h, 1, 43, 5.0, false)
+        let e6: string = Dnp3.LastError(h)
+        Program.Check(c6 == -2 && Dnp3.CommandStatus(h) == 7, "refused by opendnp3 : " + e6)
+        let c7: int = Dnp3.Command(h, 9, 1, 1.0, false)
+        let e7: string = Dnp3.LastError(h)
+        Program.Check(c7 == -2 && Dnp3.CommandStatus(h) == 4, "unknown control point : " + e7)
+        let c8: int = Dnp3.Command(h, 5, 42, 1.0, true)
+        Program.Check(c8 == -2 && Dnp3.CommandStatus(h) == 4, "select refused : no operate sent")
+
+        let t0: int = Program.Now()
+        let c9: int = Dnp3.Command(h, 1, 3, 1.0, true)
+        Program.Check(c9 == 1, "close (trip / close code), select-before-operate")
+        Program.Check(Program.WaitValue(h, 30, 2, 77.25, 3000), "analog event (g32v7) 77.25")
+        Program.Check(Program.WaitValue(h, 1, 2, 1.0, 3000), "binary event with relative time (g2v3 after a CTO g51)")
+        let tb: int = Dnp3.Time(h, 1, 2)
+        Program.Check(tb >= t0 - 2000 && tb <= Program.Now() + 2000, "its time, from the CTO : " + String.FromInt(tb - t0) + " ms after the control")
+        Program.Check(Program.WaitValue(h, 20, 0, 5.0, 3000), "counter event (g22v5) 5")
+        Program.Check(Program.WaitValue(h, 3, 0, 2.0, 3000), "double-bit event")
+
+        Dnp3.SetPolling(h, 0, 0, true)
+        Program.Sleep(500)
+        let c10: int = Dnp3.Command(h, 1, 3, 0.0, false)
+        let e10: string = Dnp3.LastError(h)
+        Program.Check(c10 == 1 && Program.WaitValue(h, 30, 2, 88.5, 3000), "unsolicited : event polls stopped, the change still arrives " + e10)
+
+        Program.Sleep(7000)
+        let n2: int = Dnp3.Integrity(h, 5000)
+        Program.Check(Dnp3.IsUp(h) && n2 >= 610, "7 s without polls (opendnp3 asks the link status) : link kept, integrity " + String.FromInt(n2))
+        Dnp3.Close(h)
+    }
+
+    public static void Server(port: int) {
+        Program.Check(Dnp3.ServerStart("127.0.0.1", port, 10), "simulator listens " + Dnp3.ServerLastError())
+        Dnp3.ServerSet(1, 0, 1.0, 1)
+        Dnp3.ServerSet(1, 1, 0.0, 1)
+        Dnp3.ServerSet(3, 0, 2.0, 1)
+        Dnp3.ServerSet(10, 0, 1.0, 1)
+        Dnp3.ServerSet(20, 0, 123456.0, 1)
+        Dnp3.ServerSet(21, 0, 100.0, 1)
+        Dnp3.ServerSet(30, 0, 253.125, 1)
+        Dnp3.ServerSet(30, 1, -12.5, 1)
+        Dnp3.ServerSet(30, 2, 7.0, 0)
+        Dnp3.ServerSet(40, 0, 240.0, 1)
+        Dnp3.ServerAddCommand(12, 0)
+        Dnp3.ServerAddCommand(12, 1)
+        Dnp3.ServerAddCommand(41, 0)
+        Dnp3.ServerAddCommand(41, 1)
+        Dnp3.ServerRefuse(41, 1, 7)
+        Console.WriteLine("ready")
+        var waited: int = 0
+        var changed: bool = false
+        while (waited < 40000 && Dnp3.ServerCommandCount() < 4) {
+            if (!changed && Dnp3.ServerGet(12, 1) == 1.0) {
+                Dnp3.ServerSet(30, 0, 260.5, 1)
+                Dnp3.ServerSet(1, 0, 0.0, 1)
+                changed = true
+            }
+            Program.Sleep(20)
+            waited = waited + 20
+        }
+        Program.Sleep(1500)
+        Program.Check(!Dnp3.ServerRestartPending(), "opendnp3 master cleared the restart bit")
+        Program.Check(Dnp3.ServerTimeSet(), "opendnp3 master set the clock (LAN procedure : record current time, g50v3)")
+        Program.Check(Dnp3.ServerGet(12, 1) == 1.0, "latch on received from opendnp3 (direct operate)")
+        Program.Check(Dnp3.ServerGet(41, 0) == 100.0, "analog outputs received (float 245.5 then int16 100)")
+        Program.Check(Dnp3.ServerGet(12, 0) == 0.0, "trip received (select-before-operate)")
+        Program.Check(Dnp3.ServerCommandCount() == 4, "4 controls executed, refused ones not : " + String.FromInt(Dnp3.ServerCommandCount()))
+        Program.Check(Dnp3.ServerPendingEvents() == 0, "events confirmed by opendnp3")
+    }
+
+    public static void Main(string[] args) {
+        let port: int = String.ToInt(Args_Get(2))
+        if (Args_Get(1) == "client") { Program.Client(port) }
+        else { Program.Server(port) }
+    }
+}

@@ -1,0 +1,1480 @@
+// facade.am — public AM API for the amalgame-dnp3 package.
+//
+// DNP3 (IEEE 1815) over TCP, port 20000 : a master (the SCADA) that keeps
+// a link to an outstation (an RTU, a pumping station's remote, a
+// substation, a recloser), holds the latest value of every point it reports
+// (integrity poll, event polls, unsolicited responses, with flags and time)
+// and sends controls ; and an outstation meant as a simulator for tests and
+// demos. Linux, macOS / BSD, Windows (MinGW-w64). Pure C over BSD sockets /
+// Winsock, no opendnp3.
+//
+//   let h: int = Dnp3.Connect("192.168.1.50", 20000, 10, 1, 2000)  // outstation 10, master 1
+//   Dnp3.Integrity(h, 5000)                                      // class 0123, waited for
+//   let f: float = Dnp3.Value(h, 30, 3)                          // analog input 3
+//   if (Dnp3.Flags(h, 30, 3) != 1) { ... }                       // not ONLINE, restart, comm lost...
+//   Dnp3.Command(h, 0, 43, 240.0, true)                          // analog output, float, select-before-operate
+//
+// The link : data link frames with their CRCs, transport segments,
+// application fragments (multi-fragment responses, confirmations). On each
+// connection : integrity poll (class 1, 2, 3 then 0), restart bit cleared
+// (and a new integrity poll), clock set when the outstation asks (LAN
+// procedure, or g50v1), unsolicited reporting enabled ; then an event
+// poll every second and an integrity poll every hour (SetPolling), and one
+// at once on an event buffer overflow. Link status requests are answered.
+//
+// Point types, by their static group : 1 binary input, 3 double-bit
+// binary input, 10 binary output status, 20 counter, 21 frozen counter, 30
+// analog input, 40 analog output status. Every variation of these, their
+// events (2, 4, 11, 22, 23, 32, 42 ; absolute time, or relative to a
+// common time of occurrence) and packed forms is read.
+//
+// Return codes : >= 0 ok, -1 no response (link down, timeout), -2 refused
+// by the outstation (a control status, or IIN), -4 bad argument.
+// LastError(h) says why in words.
+
+namespace Amalgame.Dnp3
+
+import Amalgame.String
+
+@c {
+    #include <stdio.h>
+    #include <stdint.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <errno.h>
+    #include <pthread.h>
+    #include <time.h>
+
+    /* === Portability layer ======================================
+     * Same shape as amalgame-iec104 : every OS-specific call goes
+     * through a _d3_* helper. On Windows, Winsock is resolved at
+     * runtime from ws2_32.dll (amc's [stdlib].libs has no per-OS
+     * form), so the manifest's libs stay the same on every OS. */
+    #ifdef _WIN32
+    #  ifndef _WIN32_WINNT
+    #    define _WIN32_WINNT 0x0600
+    #  endif
+    #  include <winsock2.h>
+    #  include <ws2tcpip.h>
+    #  include <windows.h>
+    static struct {
+        int    (WSAAPI *WSAStartup)(WORD, LPWSADATA);
+        int    (WSAAPI *WSAGetLastError)(void);
+        SOCKET (WSAAPI *socket)(int, int, int);
+        int    (WSAAPI *closesocket)(SOCKET);
+        int    (WSAAPI *setsockopt)(SOCKET, int, int, const char*, int);
+        int    (WSAAPI *getsockopt)(SOCKET, int, int, char*, int*);
+        int    (WSAAPI *bind)(SOCKET, const struct sockaddr*, int);
+        int    (WSAAPI *listen)(SOCKET, int);
+        SOCKET (WSAAPI *accept)(SOCKET, struct sockaddr*, int*);
+        int    (WSAAPI *connect)(SOCKET, const struct sockaddr*, int);
+        int    (WSAAPI *send)(SOCKET, const char*, int, int);
+        int    (WSAAPI *recv)(SOCKET, char*, int, int);
+        int    (WSAAPI *inet_pton)(int, const char*, void*);
+        int    (WSAAPI *WSAPoll)(LPWSAPOLLFD, ULONG, INT);
+        int    (WSAAPI *ioctlsocket)(SOCKET, long, u_long*);
+    } _d3_ws;
+    static void _d3_net_init(void) {
+        static volatile LONG done = 0;
+        if (InterlockedCompareExchange(&done, 1, 0) != 0) return;
+        HMODULE m = LoadLibraryA("ws2_32.dll");
+        if (!m) return;
+        #define _D3_WS(name) *(FARPROC*) &_d3_ws.name = GetProcAddress(m, #name)
+        _D3_WS(WSAStartup); _D3_WS(WSAGetLastError); _D3_WS(socket);
+        _D3_WS(closesocket); _D3_WS(setsockopt); _D3_WS(getsockopt);
+        _D3_WS(bind); _D3_WS(listen); _D3_WS(accept); _D3_WS(connect);
+        _D3_WS(send); _D3_WS(recv); _D3_WS(inet_pton); _D3_WS(WSAPoll);
+        _D3_WS(ioctlsocket);
+        #undef _D3_WS
+        WSADATA wsa;
+        if (_d3_ws.WSAStartup) _d3_ws.WSAStartup(MAKEWORD(2, 2), &wsa);
+    }
+    static uint16_t _d3_htons(uint16_t v) { return (uint16_t)((v << 8) | (v >> 8)); }
+    static int _d3_socket(void) {
+        _d3_net_init();
+        SOCKET s = _d3_ws.socket(AF_INET, SOCK_STREAM, 0);
+        return s == INVALID_SOCKET ? -1 : (int) s;
+    }
+    static void _d3_close(int fd)    { _d3_ws.closesocket((SOCKET) fd); }
+    static int  _d3_send(int fd, const uint8_t* b, int n) { return _d3_ws.send((SOCKET) fd, (const char*) b, n, 0); }
+    static int  _d3_recv(int fd, uint8_t* b, int n) { return _d3_ws.recv((SOCKET) fd, (char*) b, n, 0); }
+    static int  _d3_poll(int fd, int out, int ms) {
+        WSAPOLLFD p; p.fd = (SOCKET) fd; p.events = out ? POLLWRNORM : POLLRDNORM; p.revents = 0;
+        int r = _d3_ws.WSAPoll(&p, 1, ms);
+        if (r > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)) && out) return -1;
+        return r;
+    }
+    static void _d3_nonblock(int fd, int on) { u_long v = on ? 1 : 0; _d3_ws.ioctlsocket((SOCKET) fd, FIONBIO, &v); }
+    static int  _d3_sock_error(int fd) {
+        int e = 0; int len = sizeof(e);
+        if (_d3_ws.getsockopt((SOCKET) fd, SOL_SOCKET, SO_ERROR, (char*) &e, &len) != 0) return -1;
+        return e;
+    }
+    /* Called before any socket exists (address checks) : load Winsock first. */
+    static int  _d3_inet_pton(const char* h, void* dst) {
+        _d3_net_init();
+        return _d3_ws.inet_pton ? _d3_ws.inet_pton(AF_INET, h, dst) : 0;
+    }
+    static int  _d3_bind_listen(int fd, struct sockaddr_in* a) {
+        int one = 1;
+        _d3_ws.setsockopt((SOCKET) fd, SOL_SOCKET, SO_REUSEADDR, (const char*) &one, sizeof(one));
+        if (_d3_ws.bind((SOCKET) fd, (struct sockaddr*) a, sizeof(*a)) != 0) return -1;
+        return _d3_ws.listen((SOCKET) fd, 16);
+    }
+    static int  _d3_accept(int fd) { SOCKET c = _d3_ws.accept((SOCKET) fd, NULL, NULL); return c == INVALID_SOCKET ? -1 : (int) c; }
+    static int  _d3_connect_raw(int fd, struct sockaddr_in* a) { return _d3_ws.connect((SOCKET) fd, (struct sockaddr*) a, sizeof(*a)); }
+    static void _d3_nodelay(int fd) { int one = 1; _d3_ws.setsockopt((SOCKET) fd, IPPROTO_TCP, TCP_NODELAY, (const char*) &one, sizeof(one)); }
+    static int64_t _d3_now_ms(void) { return (int64_t) GetTickCount64(); }
+    #else
+    #  include <unistd.h>
+    #  include <fcntl.h>
+    #  include <sys/socket.h>
+    #  include <netinet/in.h>
+    #  include <netinet/tcp.h>
+    #  include <arpa/inet.h>
+    #  include <poll.h>
+    #  include <signal.h>
+    #  include <termios.h>
+    #  ifndef MSG_NOSIGNAL
+    #    define MSG_NOSIGNAL 0     /* macOS / BSD : SO_NOSIGPIPE below */
+    #  endif
+    static uint16_t _d3_htons(uint16_t v) { return htons(v); }
+    static int _d3_socket(void) {
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+    #  ifdef SO_NOSIGPIPE
+        if (s >= 0) { int one = 1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)); }
+    #  endif
+        return s;
+    }
+    static void _d3_close(int fd)    { close(fd); }
+    static int  _d3_send(int fd, const uint8_t* b, int n) { return (int) send(fd, b, (size_t) n, MSG_NOSIGNAL); }
+    static int  _d3_recv(int fd, uint8_t* b, int n) { return (int) recv(fd, b, (size_t) n, 0); }
+    static int  _d3_poll(int fd, int out, int ms) {
+        struct pollfd p; p.fd = fd; p.events = out ? POLLOUT : POLLIN; p.revents = 0;
+        int r = poll(&p, 1, ms);
+        if (r > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)) && out) return -1;
+        return r;
+    }
+    static void _d3_nonblock(int fd, int on) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        fcntl(fd, F_SETFL, on ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+    }
+    static int  _d3_sock_error(int fd) {
+        int e = 0; socklen_t len = sizeof(e);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &len) != 0) return -1;
+        return e;
+    }
+    static int  _d3_inet_pton(const char* h, void* dst) { return inet_pton(AF_INET, h, dst); }
+    static int  _d3_bind_listen(int fd, struct sockaddr_in* a) {
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(fd, (struct sockaddr*) a, sizeof(*a)) != 0) return -1;
+        return listen(fd, 16);
+    }
+    static int  _d3_accept(int fd) { return accept(fd, NULL, NULL); }
+    static int  _d3_connect_raw(int fd, struct sockaddr_in* a) { return connect(fd, (struct sockaddr*) a, sizeof(*a)); }
+    static void _d3_nodelay(int fd) { int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)); }
+    static int64_t _d3_now_ms(void) {
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    }
+    #endif
+    #include <gc.h>
+
+    /* IPv4 literal or "localhost". PLCs are addressed by IP. */
+    static int _d3_addr(const char* host, int port, struct sockaddr_in* a) {
+        memset(a, 0, sizeof(*a));
+        a->sin_family = AF_INET;
+        a->sin_port = _d3_htons((uint16_t) port);
+        if (!host || !host[0] || strcmp(host, "localhost") == 0) host = "127.0.0.1";
+        return _d3_inet_pton(host, &a->sin_addr) == 1;
+    }
+
+    /* Connect with a timeout : non-blocking connect, then wait for
+     * writability. A blocking connect to an unreachable PLC would
+     * stall the poll loop for the OS timeout (~20 s or more). */
+    static int _d3_connect(const char* host, int port, int timeout_ms) {
+        struct sockaddr_in a;
+        if (!_d3_addr(host, port, &a)) return -1;
+        int fd = _d3_socket();
+        if (fd < 0) return -1;
+        _d3_nonblock(fd, 1);
+        if (_d3_connect_raw(fd, &a) != 0) {
+            int r = _d3_poll(fd, 1, timeout_ms);
+            if (r <= 0 || _d3_sock_error(fd) != 0) { _d3_close(fd); return -1; }
+        }
+        _d3_nonblock(fd, 0);
+        _d3_nodelay(fd);
+        return fd;
+    }
+
+    static int _d3_send_all(int fd, const uint8_t* b, int n) {
+        int sent = 0;
+        while (sent < n) {
+            int w = _d3_send(fd, b + sent, n - sent);
+            if (w <= 0) return 0;
+            sent += w;
+        }
+        return 1;
+    }
+
+    /* Read exactly n bytes before `deadline` (monotonic ms).
+     * Returns 1 ok, 0 timeout, -1 connection closed or error. */
+    static int _d3_recv_all(int fd, uint8_t* b, int n, int64_t deadline) {
+        int got = 0;
+        while (got < n) {
+            int left = (int) (deadline - _d3_now_ms());
+            if (left <= 0) return 0;
+            int p = _d3_poll(fd, 0, left);
+            if (p == 0) return 0;
+            if (p < 0) return -1;
+            int r = _d3_recv(fd, b + got, n - got);
+            if (r <= 0) return -1;
+            got += r;
+        }
+        return 1;
+    }
+    #include <gc.h>
+    #include <math.h>
+
+    static code_string _d3_text(const char* t) {
+        size_t n = strlen(t);
+        char* out = (char*) GC_MALLOC_ATOMIC(n + 1);
+        memcpy(out, t, n + 1);
+        return (code_string) out;
+    }
+    static void     _d3_put16(uint8_t* p, uint16_t v) { p[0] = (uint8_t) v; p[1] = (uint8_t) (v >> 8); }
+    static uint16_t _d3_get16(const uint8_t* p) { return (uint16_t) (p[0] | (p[1] << 8)); }
+    static uint32_t _d3_get24(const uint8_t* p) { return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16); }
+    static void     _d3_put24(uint8_t* p, uint32_t v) { p[0] = (uint8_t) v; p[1] = (uint8_t) (v >> 8); p[2] = (uint8_t) (v >> 16); }
+    static uint32_t _d3_get32(const uint8_t* p) { return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24); }
+    static void     _d3_put32(uint8_t* p, uint32_t v) { p[0] = (uint8_t) v; p[1] = (uint8_t) (v >> 8); p[2] = (uint8_t) (v >> 16); p[3] = (uint8_t) (v >> 24); }
+    static void _d3_sleep_ms(int ms) {
+    #ifdef _WIN32
+        Sleep((DWORD) ms);
+    #else
+        struct timespec ts; ts.tv_sec = ms / 1000; ts.tv_nsec = (long) (ms % 1000) * 1000000L;
+        while (nanosleep(&ts, &ts) != 0) {}
+    #endif
+    }
+    static int64_t _d3_wall_ms(void) {
+    #ifdef _WIN32
+        FILETIME ft; GetSystemTimeAsFileTime(&ft);
+        uint64_t t = ((uint64_t) ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+        return (int64_t) (t / 10000ULL) - 11644473600000LL;
+    #else
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    #endif
+    }
+
+    static void    _d3_put48(uint8_t* p, int64_t v) { for (int i = 0; i < 6; i++) p[i] = (uint8_t) (v >> (8 * i)); }
+    static int64_t _d3_get48(const uint8_t* p) { int64_t v = 0; for (int i = 5; i >= 0; i--) v = (v << 8) | p[i]; return v; }
+    static uint32_t _d3_getn(const uint8_t* p, int n) { return n == 1 ? p[0] : n == 2 ? _d3_get16(p) : _d3_get32(p); }
+
+    /* === Link layer (IEEE 1815 data link) ==============================
+     * 0x05 0x64, length, control, destination, source (little endian),
+     * CRC ; then the user data in blocks of 16 bytes, each with its CRC.
+     * CRC : polynomial 0x3D65 (reversed 0xA6BC), complemented. */
+    static uint16_t _d3_crc(const uint8_t* p, int n) {
+        uint16_t crc = 0;
+        for (int i = 0; i < n; i++) {
+            crc ^= p[i];
+            for (int b = 0; b < 8; b++) crc = (crc & 1) ? (uint16_t) ((crc >> 1) ^ 0xA6BC) : (uint16_t) (crc >> 1);
+        }
+        return (uint16_t) ~crc;
+    }
+
+    #define D3_DIR  0x80
+    #define D3_PRM  0x40
+    #define D3_FRAG 4096
+
+    static int _d3_link_send(int fd, int ctrl, int dest, int src, const uint8_t* d, int n) {
+        uint8_t f[300];
+        if (n < 0 || n > 250) return 0;
+        f[0] = 0x05; f[1] = 0x64; f[2] = (uint8_t) (5 + n); f[3] = (uint8_t) ctrl;
+        _d3_put16(f + 4, (uint16_t) dest); _d3_put16(f + 6, (uint16_t) src);
+        uint16_t c = _d3_crc(f, 8); f[8] = (uint8_t) c; f[9] = (uint8_t) (c >> 8);
+        int o = 10;
+        for (int i = 0; i < n; i += 16) {
+            int k = n - i < 16 ? n - i : 16;
+            memcpy(f + o, d + i, (size_t) k);
+            uint16_t bc = _d3_crc(d + i, k);
+            f[o + k] = (uint8_t) bc; f[o + k + 1] = (uint8_t) (bc >> 8);
+            o += k + 2;
+        }
+        return _d3_send_all(fd, f, o);
+    }
+
+    /* One frame : 1 ok, 0 timeout, -1 closed, -3 malformed (bad start, bad CRC). */
+    static int _d3_link_read(int fd, int* ctrl, int* dest, int* src, uint8_t* d, int* n, int64_t deadline) {
+        uint8_t h[10], b[300];
+        int r = _d3_recv_all(fd, h, 10, deadline);
+        if (r <= 0) return r;
+        if (h[0] != 0x05 || h[1] != 0x64 || h[2] < 5) return -3;
+        uint16_t c = _d3_crc(h, 8);
+        if (h[8] != (uint8_t) c || h[9] != (uint8_t) (c >> 8)) return -3;
+        int len = h[2] - 5, total = len + 2 * ((len + 15) / 16);
+        if (total > 0) { r = _d3_recv_all(fd, b, total, deadline); if (r <= 0) return -1; }
+        int o = 0, w = 0;
+        while (w < len) {
+            int k = len - w < 16 ? len - w : 16;
+            uint16_t bc = _d3_crc(b + o, k);
+            if (b[o + k] != (uint8_t) bc || b[o + k + 1] != (uint8_t) (bc >> 8)) return -3;
+            memcpy(d + w, b + o, (size_t) k);
+            w += k; o += k + 2;
+        }
+        *ctrl = h[3]; *dest = _d3_get16(h + 4); *src = _d3_get16(h + 6); *n = len;
+        return 1;
+    }
+
+    /* The link services of a primary frame : reset and test answered by an
+     * ACK, a request of link status by the status, confirmed user data
+     * acknowledged. 1 when the frame carries user data. `dir` : our
+     * direction bit (D3_DIR from a master, 0 from an outstation). */
+    static int _d3_link_in(int fd, int dir, int me, int peer, int ctrl, int n) {
+        if (!(ctrl & D3_PRM)) return 0;
+        switch (ctrl & 0x0F) {
+            case 0: case 2: _d3_link_send(fd, dir | 0x00, peer, me, 0, 0); return 0;
+            case 3: _d3_link_send(fd, dir | 0x00, peer, me, 0, 0); return n > 0;
+            case 4: return n > 0;
+            case 9: _d3_link_send(fd, dir | 0x0B, peer, me, 0, 0); return 0;
+        }
+        return 0;
+    }
+
+    /* === Transport : segments of 249 bytes, FIR / FIN, sequence ========= */
+
+    static int _d3_send_apdu(int fd, int ctrl, int dest, int src, uint8_t* tseq, const uint8_t* a, int n) {
+        int off = 0, first = 1;
+        do {
+            int k = n - off > 249 ? 249 : n - off;
+            uint8_t seg[250];
+            seg[0] = (uint8_t) ((first ? 0x40 : 0) | (off + k >= n ? 0x80 : 0) | (*tseq & 0x3F));
+            *tseq = (uint8_t) ((*tseq + 1) & 0x3F);
+            memcpy(seg + 1, a + off, (size_t) k);
+            if (!_d3_link_send(fd, ctrl, dest, src, seg, k + 1)) return 0;
+            off += k; first = 0;
+        } while (off < n);
+        return 1;
+    }
+
+    typedef struct { uint8_t buf[D3_FRAG]; int n, active, next; } d3_rx_t;
+
+    /* A segment ; 1 when a fragment is complete (in t->buf, t->n). */
+    static int _d3_rx_segment(d3_rx_t* t, const uint8_t* s, int n) {
+        if (n < 1) return 0;
+        int th = s[0], seq = th & 0x3F;
+        if (th & 0x40) { t->n = 0; t->active = 1; }
+        else if (!t->active || seq != t->next) { t->active = 0; return 0; }
+        if (t->n + n - 1 > D3_FRAG) { t->active = 0; return 0; }
+        memcpy(t->buf + t->n, s + 1, (size_t) (n - 1)); t->n += n - 1;
+        t->next = (seq + 1) & 0x3F;
+        if (th & 0x80) { t->active = 0; return 1; }
+        return 0;
+    }
+
+    /* === Objects ========================================================
+     * Bytes per object of a group / variation ; -1, -2 : packed, 1 or 2
+     * bits a point ; 0 : not known (the parse stops there). */
+    static int _d3_objsize(int g, int v) {
+        switch (g) {
+            case 1:  case 10: return v == 1 ? -1 : v == 2 ? 1 : 0;
+            case 2:  case 4:  return v == 1 ? 1 : v == 2 ? 7 : v == 3 ? 3 : 0;
+            case 3:  return v == 1 ? -2 : v == 2 ? 1 : 0;
+            case 11: case 13: return v == 1 ? 1 : v == 2 ? 7 : 0;
+            case 12: return v == 1 ? 11 : 0;
+            case 20: return v == 1 ? 5 : v == 2 ? 3 : v == 5 ? 4 : v == 6 ? 2 : 0;
+            case 21: return v == 1 ? 5 : v == 2 ? 3 : v == 5 ? 11 : v == 6 ? 9 : v == 9 ? 4 : v == 10 ? 2 : 0;
+            case 22: case 23: return v == 1 ? 5 : v == 2 ? 3 : v == 5 ? 11 : v == 6 ? 9 : 0;
+            case 30: return v == 1 ? 5 : v == 2 ? 3 : v == 3 ? 4 : v == 4 ? 2 : v == 5 ? 5 : v == 6 ? 9 : 0;
+            case 32: case 42: case 43: {
+                static const int s[] = {0, 5, 3, 11, 9, 5, 9, 11, 15};
+                return v >= 1 && v <= 8 ? s[v] : 0;
+            }
+            case 40: case 41: return v == 1 ? 5 : v == 2 ? 3 : v == 3 ? 5 : v == 4 ? 9 : 0;
+            case 50: return v == 1 || v == 3 ? 6 : v == 4 ? 11 : 0;
+            case 51: return v == 1 || v == 2 ? 6 : 0;
+            case 52: return v == 1 || v == 2 ? 2 : 0;
+            case 80: return v == 1 ? -1 : 0;
+            case 110: case 111: return v;
+        }
+        return 0;
+    }
+
+    static float  _d3_f32(const uint8_t* p) { uint32_t u = _d3_get32(p); float f; memcpy(&f, &u, 4); return f; }
+    static double _d3_f64(const uint8_t* p) { uint64_t u = (uint64_t) _d3_get32(p) | ((uint64_t) _d3_get32(p + 4) << 32); double d; memcpy(&d, &u, 8); return d; }
+
+    /* A measurement object : its point type (the static group : 1 binary
+     * input, 3 double-bit, 10 binary output, 20 counter, 21 frozen counter,
+     * 30 analog input, 40 analog output), value, flags, time (0 : none).
+     * 1 if it is one ; `cto` : the common time of occurrence (group 51). */
+    static int _d3_decode(int g, int v, const uint8_t* e, int64_t cto, int* type, double* val, int* flags, int64_t* ts) {
+        *ts = 0; *flags = 0x01;
+        switch (g) {
+            case 1: case 2: case 10: case 11:
+                *type = g <= 2 ? 1 : 10; *flags = e[0] & 0x7F; *val = (e[0] >> 7) & 1;
+                if ((g == 2 || g == 11) && v == 2) *ts = _d3_get48(e + 1);
+                if (g == 2 && v == 3) *ts = cto + _d3_get16(e + 1);
+                return 1;
+            case 3: case 4:
+                *type = 3; *flags = e[0] & 0x3F; *val = (e[0] >> 6) & 3;
+                if (g == 4 && v == 2) *ts = _d3_get48(e + 1);
+                if (g == 4 && v == 3) *ts = cto + _d3_get16(e + 1);
+                return 1;
+            case 20: case 21: case 22: case 23: {
+                *type = g == 20 || g == 22 ? 20 : 21;
+                int noflag = (g == 20 && (v == 5 || v == 6)) || (g == 21 && (v == 9 || v == 10));
+                int wide = v == 1 || v == 5 || v == 9;
+                const uint8_t* x = noflag ? e : e + 1;
+                if (!noflag) *flags = e[0];
+                *val = wide ? (double) _d3_get32(x) : (double) _d3_get16(x);
+                if (!noflag && (v == 5 || v == 6) && g != 20) *ts = _d3_get48(x + (wide ? 4 : 2));
+                return 1;
+            }
+            case 30:
+                *type = 30;
+                switch (v) {
+                    case 1: *flags = e[0]; *val = (int32_t) _d3_get32(e + 1); return 1;
+                    case 2: *flags = e[0]; *val = (int16_t) _d3_get16(e + 1); return 1;
+                    case 3: *val = (int32_t) _d3_get32(e); return 1;
+                    case 4: *val = (int16_t) _d3_get16(e); return 1;
+                    case 5: *flags = e[0]; *val = _d3_f32(e + 1); return 1;
+                    case 6: *flags = e[0]; *val = _d3_f64(e + 1); return 1;
+                }
+                return 0;
+            case 32: case 42:
+                *type = g == 32 ? 30 : 40; *flags = e[0];
+                switch (v) {
+                    case 1: *val = (int32_t) _d3_get32(e + 1); return 1;
+                    case 2: *val = (int16_t) _d3_get16(e + 1); return 1;
+                    case 3: *val = (int32_t) _d3_get32(e + 1); *ts = _d3_get48(e + 5); return 1;
+                    case 4: *val = (int16_t) _d3_get16(e + 1); *ts = _d3_get48(e + 3); return 1;
+                    case 5: *val = _d3_f32(e + 1); return 1;
+                    case 6: *val = _d3_f64(e + 1); return 1;
+                    case 7: *val = _d3_f32(e + 1); *ts = _d3_get48(e + 5); return 1;
+                    case 8: *val = _d3_f64(e + 1); *ts = _d3_get48(e + 9); return 1;
+                }
+                return 0;
+            case 40:
+                *type = 40; *flags = e[0];
+                switch (v) {
+                    case 1: *val = (int32_t) _d3_get32(e + 1); return 1;
+                    case 2: *val = (int16_t) _d3_get16(e + 1); return 1;
+                    case 3: *val = _d3_f32(e + 1); return 1;
+                    case 4: *val = _d3_f64(e + 1); return 1;
+                }
+                return 0;
+        }
+        return 0;
+    }
+
+    /* Walks the object headers of a fragment ; calls `fn` for each object
+     * (group, variation, index, its bytes ; packed points one by one with
+     * their bit value in `bits`). 1 when every header was understood. */
+    typedef void (*d3_obj_fn)(void* ctx, int g, int v, uint32_t index, const uint8_t* e, int size, int bits);
+
+    static int _d3_walk(const uint8_t* p, int n, d3_obj_fn fn, void* ctx) {
+        int off = 0;
+        while (off + 3 <= n) {
+            int g = p[off], v = p[off + 1], q = p[off + 2]; off += 3;
+            int pre = (q >> 4) & 7, rc = q & 0x0F;
+            uint32_t start = 0, count = 0;
+            switch (rc) {
+                case 0: if (off + 2 > n) return 0; start = p[off]; count = p[off + 1] >= p[off] ? (uint32_t) (p[off + 1] - p[off] + 1) : 0; off += 2; break;
+                case 1: { if (off + 4 > n) return 0; uint32_t a = _d3_get16(p + off), b = _d3_get16(p + off + 2); start = a; count = b >= a ? b - a + 1 : 0; off += 4; break; }
+                case 2: { if (off + 8 > n) return 0; uint32_t a = _d3_get32(p + off), b = _d3_get32(p + off + 4); start = a; count = b >= a ? b - a + 1 : 0; off += 8; break; }
+                case 6: count = 0; break;
+                case 7: if (off + 1 > n) return 0; count = p[off]; off += 1; break;
+                case 8: if (off + 2 > n) return 0; count = _d3_get16(p + off); off += 2; break;
+                case 9: if (off + 4 > n) return 0; count = _d3_get32(p + off); off += 4; break;
+                default: return 0;
+            }
+            if (count > 65536) return 0;
+            int ps = pre == 0 ? 0 : (pre == 1 || pre == 4) ? 1 : (pre == 2 || pre == 5) ? 2 : (pre == 3 || pre == 6) ? 4 : -1;
+            if (ps < 0) return 0;
+            int sz = _d3_objsize(g, v);
+            if (sz == 0 && pre < 4 && count > 0) return 0;
+            if (sz < 0) {
+                int bits = -sz, bytes = (int) ((count * (uint32_t) bits + 7) / 8);
+                if (pre != 0 || off + bytes > n) return 0;
+                for (uint32_t i = 0; i < count; i++) {
+                    uint32_t bp = i * (uint32_t) bits;
+                    int val = (p[off + bp / 8] >> (bp % 8)) & (bits == 1 ? 1 : 3);
+                    fn(ctx, g, v, start + i, 0, 0, val);
+                }
+                off += bytes;
+                continue;
+            }
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t idx = start + i; int osz = sz;
+                if (pre >= 1 && pre <= 3) { if (off + ps > n) return 0; idx = _d3_getn(p + off, ps); off += ps; }
+                else if (pre >= 4) { if (off + ps > n) return 0; osz = (int) _d3_getn(p + off, ps); off += ps; }
+                if (osz < 0 || off + osz > n) return 0;
+                fn(ctx, g, v, idx, p + off, osz, -1);
+                off += osz;
+            }
+        }
+        return off == n;
+    }
+
+    static const char* _d3_status_text(int s) {
+        switch (s) {
+            case 0: return "success";
+            case 1: return "the select timed out before the operate";
+            case 2: return "operate without a matching select";
+            case 3: return "format error in the request";
+            case 4: return "control not supported for this point";
+            case 5: return "a control is already active on this point";
+            case 6: return "hardware error";
+            case 7: return "the point is in local control";
+            case 8: return "too many objects in the request";
+            case 9: return "not authorized";
+            case 10: return "inhibited by a local automation";
+            case 11: return "the device cannot process it now";
+            case 12: return "value out of range";
+            case 13: return "a downstream device is in local control";
+            case 14: return "already complete";
+            case 15: return "blocked";
+            case 16: return "cancelled";
+            case 17: return "blocked by another master";
+            case 18: return "a downstream device failed";
+            case 126: return "not participating";
+        }
+        return "undefined status";
+    }
+
+    /* === Master =========================================================== */
+
+    typedef struct { uint32_t key; int used; int flags; double value; int64_t rx_ms, ts_ms; } d3_point_t;
+    #define D3_SLOTS 16384
+    #define D3_MAX_CONN 32
+
+    static d3_point_t* _d3_slot(d3_point_t* t, uint32_t key, int create) {
+        uint32_t h = (key * 2654435761u) % D3_SLOTS;
+        for (int k = 0; k < D3_SLOTS; k++) {
+            d3_point_t* p = &t[(h + k) % D3_SLOTS];
+            if (p->used && p->key == key) return p;
+            if (!p->used) { if (!create) return 0; p->used = 1; p->key = key; p->flags = -1; return p; }
+        }
+        return 0;
+    }
+    static uint32_t _d3_key(int type, uint32_t index) { return ((uint32_t) type << 24) | (index & 0xFFFFFF); }
+
+    typedef struct {
+        char host[64]; int port, station, master, timeout_ms;
+        int fd, up, stop, failures;
+        int64_t event_ms, integrity_ms, next_event, next_integrity, restart_at, time_at;
+        int unsol, unsol_done, need_integrity, demand_integrity, need_restart_clear, need_time;
+        uint8_t tseq, aseq;
+        d3_rx_t rx;
+        int iin, resp_iin;
+        uint8_t resp[D3_FRAG]; int resp_n;
+        int64_t cto, stored, integrity_done, integrity_count;
+        pthread_t th; pthread_mutex_t mu;
+        d3_point_t* pts; int npts;
+        int cmd_state; uint8_t cmd_obj[32]; int cmd_len, cmd_sbo, cmd_result, cmd_status, cmd_iin;
+        char err[256];
+    } d3_conn_t;
+
+    static d3_conn_t*      _d3_conns[D3_MAX_CONN];
+    static pthread_mutex_t _d3_conns_mu = PTHREAD_MUTEX_INITIALIZER;
+    static d3_conn_t* _d3_get(int64_t h) { return h >= 0 && h < D3_MAX_CONN ? _d3_conns[h] : 0; }
+
+    static void _d3_store_obj(void* ctx, int g, int v, uint32_t index, const uint8_t* e, int size, int bits) {
+        d3_conn_t* c = (d3_conn_t*) ctx;
+        int type = 0, flags = 0x01; double val = 0; int64_t ts = 0;
+        (void) size;
+        if (bits >= 0) {
+            if (g == 80) return;
+            type = g == 1 ? 1 : g == 3 ? 3 : 10; val = bits;
+        } else if (g == 51) { c->cto = _d3_get48(e); return; }
+        else if (!_d3_decode(g, v, e, c->cto, &type, &val, &flags, &ts)) return;
+        d3_point_t* p = _d3_slot(c->pts, _d3_key(type, index), 1);
+        if (!p) return;
+        int64_t now = _d3_wall_ms();
+        if (p->flags < 0) c->npts++;
+        p->value = val; p->flags = flags; p->rx_ms = now; p->ts_ms = ts ? ts : now;
+        c->stored++;
+    }
+
+    /* A response fragment (the caller does not hold the lock) : IIN, objects,
+     * confirmation when asked. */
+    static void _d3_on_response(d3_conn_t* c, const uint8_t* p, int n, int uns) {
+        int ac = p[0];
+        pthread_mutex_lock(&c->mu);
+        c->iin = (p[2] << 8) | p[3];
+        int64_t now = _d3_now_ms();
+        if ((p[2] & 0x80) && now - c->restart_at > 10000) c->need_restart_clear = 1;
+        if ((p[2] & 0x10) && now - c->time_at > 30000) c->need_time = 1;
+        if (p[3] & 0x08) c->need_integrity = 1;
+        if ((p[2] & 0x0E) && !uns) c->next_event = 0;
+        c->cto = 0;
+        _d3_walk(p + 4, n - 4, _d3_store_obj, c);
+        pthread_mutex_unlock(&c->mu);
+        if (ac & 0x20) {
+            uint8_t cf[2] = {(uint8_t) (0xC0 | (uns ? 0x10 : 0) | (ac & 0x0F)), 0};
+            _d3_send_apdu(c->fd, D3_DIR | D3_PRM | 4, c->station, c->master, &c->tseq, cf, 2);
+        }
+    }
+
+    /* One fragment from the station before deadline : 1 got (c->rx), 0
+     * timeout, -1 connection lost or malformed. */
+    static int _d3_receive(d3_conn_t* c, int64_t deadline) {
+        uint8_t d[260]; int ctrl, dest, src, n;
+        for (;;) {
+            int left = (int) (deadline - _d3_now_ms());
+            if (left <= 0) return 0;
+            int p = _d3_poll(c->fd, 0, left);
+            if (p == 0) return 0;
+            if (p < 0) return -1;
+            int r = _d3_link_read(c->fd, &ctrl, &dest, &src, d, &n, _d3_now_ms() + c->timeout_ms);
+            if (r <= 0) return -1;
+            if (dest != c->master || src != c->station) continue;
+            if (!_d3_link_in(c->fd, D3_DIR, c->master, c->station, ctrl, n)) continue;
+            if (_d3_rx_segment(&c->rx, d, n)) return 1;
+        }
+    }
+
+    /* A request and its response, every fragment confirmed when asked,
+     * unsolicited fragments taken meanwhile. 1 ok (c->resp : the objects of
+     * the last fragment), -1 no response in time, -3 connection lost. */
+    static int _d3_request(d3_conn_t* c, int fc, const uint8_t* obj, int on) {
+        uint8_t a[64];
+        if (on > 62) return -3;
+        int seq = c->aseq; c->aseq = (uint8_t) ((c->aseq + 1) & 0x0F);
+        a[0] = (uint8_t) (0xC0 | seq); a[1] = (uint8_t) fc;
+        if (on > 0) memcpy(a + 2, obj, (size_t) on);
+        if (!_d3_send_apdu(c->fd, D3_DIR | D3_PRM | 4, c->station, c->master, &c->tseq, a, on + 2)) return -3;
+        int64_t deadline = _d3_now_ms() + c->timeout_ms;
+        int want = seq;
+        for (;;) {
+            int r = _d3_receive(c, deadline);
+            if (r == 0) return -1;
+            if (r < 0) return -3;
+            const uint8_t* p = c->rx.buf; int n = c->rx.n;
+            if (n < 4) continue;
+            if (p[1] == 130) { _d3_on_response(c, p, n, 1); continue; }
+            if (p[1] != 129 || (p[0] & 0x0F) != want) continue;
+            _d3_on_response(c, p, n, 0);
+            if (p[0] & 0x40) {
+                memcpy(c->resp, p + 4, (size_t) (n - 4)); c->resp_n = n - 4; c->resp_iin = (p[2] << 8) | p[3];
+                return 1;
+            }
+            want = (want + 1) & 0x0F;
+            deadline = _d3_now_ms() + c->timeout_ms;
+        }
+    }
+
+    /* The status of the first object echoed in a command response, or -1. */
+    static int _d3_echo_status(const uint8_t* p, int n) {
+        if (n < 3) return -1;
+        int g = p[0], v = p[1], q = p[2], off = 3, sz = _d3_objsize(g, v);
+        if ((g != 12 && g != 41) || sz <= 0) return -1;
+        if (q == 0x17) off += 2; else if (q == 0x28) off += 4; else if (q == 0x39) off += 8; else return -1;
+        if (off + sz > n) return -1;
+        return p[off + sz - 1];
+    }
+
+    static void _d3_drop(d3_conn_t* c, const char* why) {
+        if (c->fd >= 0) { _d3_close(c->fd); c->fd = -1; }
+        if (why) snprintf(c->err, sizeof(c->err), "%s", why);
+        c->up = 0;
+    }
+
+    static const uint8_t _d3_integrity[] = {60, 2, 6, 60, 3, 6, 60, 4, 6, 60, 1, 6};
+    static const uint8_t _d3_events[]    = {60, 2, 6, 60, 3, 6, 60, 4, 6};
+
+    /* The connection's thread : connects, polls (integrity on connection,
+     * on a restart or an overflow, then every integrity_ms ; events every
+     * event_ms), clears the restart bit, sets the station's clock when it
+     * asks, enables unsolicited reporting, takes unsolicited responses,
+     * runs the caller's commands, reconnects after a loss. */
+    static void* _d3_thread(void* arg) {
+        d3_conn_t* c = (d3_conn_t*) arg;
+        for (;;) {
+            pthread_mutex_lock(&c->mu);
+            if (c->stop) { pthread_mutex_unlock(&c->mu); break; }
+            int fd = c->fd;
+            pthread_mutex_unlock(&c->mu);
+            if (fd < 0) {
+                int nfd = _d3_connect(c->host, c->port, c->timeout_ms);
+                pthread_mutex_lock(&c->mu);
+                if (nfd < 0) {
+                    snprintf(c->err, sizeof(c->err), "no answer from %s:%d", c->host, c->port);
+                    pthread_mutex_unlock(&c->mu);
+                    for (int i = 0; i < 10; i++) { _d3_sleep_ms(100); if (c->stop) break; }
+                    continue;
+                }
+                c->fd = nfd; c->tseq = 0; c->rx.active = 0; c->need_integrity = 1; c->unsol_done = 0; c->failures = 0;
+                pthread_mutex_unlock(&c->mu);
+                continue;
+            }
+            pthread_mutex_lock(&c->mu);
+            int64_t now = _d3_now_ms();
+            int task = 0;
+            uint8_t obj[32]; int ol = 0, sbo = 0;
+            if (c->cmd_state == 1) { task = 1; c->cmd_state = 3; ol = c->cmd_len; memcpy(obj, c->cmd_obj, (size_t) ol); sbo = c->cmd_sbo; }
+            else if (c->need_restart_clear) task = 2;
+            else if (c->need_integrity || c->demand_integrity || (c->integrity_ms > 0 && now >= c->next_integrity)) task = 3;
+            else if (c->need_time) task = 4;
+            else if (c->unsol && !c->unsol_done) task = 5;
+            else if (c->event_ms > 0 && now >= c->next_event) task = 6;
+            pthread_mutex_unlock(&c->mu);
+            int r = 1;
+            if (task == 0) {
+                int p = _d3_poll(c->fd, 0, 20);
+                if (p < 0) r = -3;
+                else if (p > 0) {
+                    int g = _d3_receive(c, _d3_now_ms() + c->timeout_ms);
+                    if (g < 0) r = -3;
+                    else if (g == 1 && c->rx.n >= 4 && c->rx.buf[1] == 130) _d3_on_response(c, c->rx.buf, c->rx.n, 1);
+                }
+            } else if (task == 1) {
+                int status = -1;
+                r = _d3_request(c, sbo ? 3 : 5, obj, ol);
+                if (r == 1) status = _d3_echo_status(c->resp, c->resp_n);
+                if (r == 1 && sbo && status == 0) {
+                    r = _d3_request(c, 4, obj, ol);
+                    status = r == 1 ? _d3_echo_status(c->resp, c->resp_n) : -1;
+                }
+                pthread_mutex_lock(&c->mu);
+                c->cmd_result = r != 1 ? -1 : status == 0 ? 1 : -2;
+                c->cmd_status = status; c->cmd_iin = c->resp_iin; c->cmd_state = c->cmd_state == 4 ? 0 : 2;
+                pthread_mutex_unlock(&c->mu);
+            } else if (task == 2) {
+                static const uint8_t w[] = {80, 1, 0x00, 7, 7, 0};
+                pthread_mutex_lock(&c->mu); c->need_restart_clear = 0; c->restart_at = now; pthread_mutex_unlock(&c->mu);
+                r = _d3_request(c, 2, w, 6);
+                if (r == 1) { pthread_mutex_lock(&c->mu); c->need_integrity = 1; c->need_restart_clear = 0; pthread_mutex_unlock(&c->mu); }
+            } else if (task == 3) {
+                pthread_mutex_lock(&c->mu); c->stored = 0; pthread_mutex_unlock(&c->mu);
+                r = _d3_request(c, 1, _d3_integrity, sizeof(_d3_integrity));
+                if (r == 1) {
+                    pthread_mutex_lock(&c->mu);
+                    c->need_integrity = 0; c->demand_integrity = 0; c->integrity_count = c->stored; c->integrity_done++;
+                    c->next_integrity = _d3_now_ms() + c->integrity_ms; c->next_event = _d3_now_ms() + c->event_ms;
+                    c->up = 1; c->err[0] = 0;
+                    pthread_mutex_unlock(&c->mu);
+                }
+            } else if (task == 4) {
+                /* LAN procedure : record the current time, then write it (g50v3) ;
+                 * a station without it gets the time now (g50v1). */
+                pthread_mutex_lock(&c->mu); c->need_time = 0; c->time_at = now; pthread_mutex_unlock(&c->mu);
+                int64_t t0 = _d3_wall_ms();
+                r = _d3_request(c, 24, 0, 0);
+                uint8_t o[10] = {50, 3, 0x07, 1};
+                if (r == 1 && !(c->resp_iin & 0x03)) { _d3_put48(o + 4, t0); r = _d3_request(c, 2, o, 10); }
+                if (r == 1 && (c->resp_iin & 0x03)) { o[1] = 1; _d3_put48(o + 4, _d3_wall_ms()); r = _d3_request(c, 2, o, 10); }
+                if (r == 1) { pthread_mutex_lock(&c->mu); c->need_time = 0; pthread_mutex_unlock(&c->mu); }
+            } else if (task == 5) {
+                r = _d3_request(c, 20, _d3_events, sizeof(_d3_events));
+                pthread_mutex_lock(&c->mu); c->unsol_done = 1; pthread_mutex_unlock(&c->mu);
+            } else if (task == 6) {
+                r = _d3_request(c, 1, _d3_events, sizeof(_d3_events));
+                pthread_mutex_lock(&c->mu); c->next_event = _d3_now_ms() + c->event_ms; pthread_mutex_unlock(&c->mu);
+            }
+            pthread_mutex_lock(&c->mu);
+            if (r == -3) _d3_drop(c, "connection lost");
+            else if (r == -1) {
+                c->failures++;
+                snprintf(c->err, sizeof(c->err), "no response from the station within %d ms", c->timeout_ms);
+                if (c->failures >= 3) { _d3_drop(c, "no response from the station (3 requests)"); c->failures = 0; }
+            } else if (task != 0) c->failures = 0;
+            pthread_mutex_unlock(&c->mu);
+        }
+        return 0;
+    }
+
+    static int64_t _d3_open(const char* host, int64_t port, int64_t station, int64_t master, int64_t timeout_ms) {
+        struct sockaddr_in a;
+        if (!_d3_addr(host, (int) port, &a) || port <= 0 || port > 65535) return -1;
+        if (station < 0 || station > 65519 || master < 0 || master > 65519 || station == master) return -1;
+        d3_conn_t* c = (d3_conn_t*) calloc(1, sizeof(d3_conn_t));
+        if (!c) return -1;
+        c->pts = (d3_point_t*) calloc(D3_SLOTS, sizeof(d3_point_t));
+        if (!c->pts) { free(c); return -1; }
+        snprintf(c->host, sizeof(c->host), "%s", host && host[0] ? host : "127.0.0.1");
+        c->port = (int) port; c->station = (int) station; c->master = (int) master;
+        c->timeout_ms = timeout_ms > 0 ? (int) timeout_ms : 2000; c->fd = -1;
+        c->event_ms = 1000; c->integrity_ms = 3600000; c->unsol = 1;
+        c->restart_at = c->time_at = -1000000;
+        pthread_mutex_init(&c->mu, NULL);
+        int64_t h = -1;
+        pthread_mutex_lock(&_d3_conns_mu);
+        for (int i = 0; i < D3_MAX_CONN; i++) if (!_d3_conns[i]) { _d3_conns[i] = c; h = i; break; }
+        pthread_mutex_unlock(&_d3_conns_mu);
+        if (h < 0 || pthread_create(&c->th, NULL, _d3_thread, c) != 0) {
+            if (h >= 0) { pthread_mutex_lock(&_d3_conns_mu); _d3_conns[h] = 0; pthread_mutex_unlock(&_d3_conns_mu); }
+            free(c->pts); free(c); return -1;
+        }
+        return h;
+    }
+
+    static void _d3_close_handle(int64_t h) {
+        pthread_mutex_lock(&_d3_conns_mu);
+        d3_conn_t* c = _d3_get(h);
+        if (c) _d3_conns[h] = 0;
+        pthread_mutex_unlock(&_d3_conns_mu);
+        if (!c) return;
+        pthread_mutex_lock(&c->mu); c->stop = 1; pthread_mutex_unlock(&c->mu);
+        pthread_join(c->th, NULL);
+        if (c->fd >= 0) _d3_close(c->fd);
+        free(c->pts);
+        pthread_mutex_destroy(&c->mu);
+        free(c);
+    }
+
+    static void _d3_wait(d3_conn_t* c, int64_t until) {
+        int64_t left = until - _d3_now_ms();
+        if (left <= 0) return;
+        pthread_mutex_unlock(&c->mu);
+        _d3_sleep_ms(left > 10 ? 10 : (int) left);
+        pthread_mutex_lock(&c->mu);
+    }
+
+    static int64_t _d3_integrity_now(int64_t h, int64_t timeout_ms) {
+        d3_conn_t* c = _d3_get(h);
+        if (!c) return -4;
+        pthread_mutex_lock(&c->mu);
+        int64_t done = c->integrity_done, until = _d3_now_ms() + timeout_ms;
+        c->demand_integrity = 1;
+        while (c->integrity_done == done && _d3_now_ms() < until) _d3_wait(c, until);
+        int64_t r = c->integrity_done != done ? c->integrity_count : -1;
+        if (r < 0 && !c->err[0]) snprintf(c->err, sizeof(c->err), "no integrity poll within %lld ms", (long long) timeout_ms);
+        pthread_mutex_unlock(&c->mu);
+        return r;
+    }
+
+    /* A control : kind 1 latch (on / off), 2 pulse (on / off), 3 close / trip
+     * (a pulse), 41 to 44 an analog output (int32, int16, float, double) ;
+     * direct operate, or select then operate. 1 done, -2 refused, -1 no
+     * response, -4 bad argument. */
+    static int64_t _d3_command(int64_t h, int64_t index, int64_t kind, double value, int sbo) {
+        d3_conn_t* c = _d3_get(h);
+        if (!c) return -4;
+        if (index < 0 || index > 65535) return -4;
+        uint8_t o[32]; int ol = 0;
+        if (kind >= 1 && kind <= 3) {
+            int on = value != 0, code = kind == 1 ? (on ? 0x03 : 0x04) : kind == 2 ? (on ? 0x01 : 0x02) : (on ? 0x41 : 0x81);
+            o[0] = 12; o[1] = 1; o[2] = 0x28; _d3_put16(o + 3, 1); _d3_put16(o + 5, (uint16_t) index);
+            o[7] = (uint8_t) code; o[8] = 1; _d3_put32(o + 9, kind == 1 ? 0 : 1000); _d3_put32(o + 13, 0); o[17] = 0;
+            ol = 18;
+        } else if (kind >= 41 && kind <= 44) {
+            int v = (int) kind - 40;
+            o[0] = 41; o[1] = (uint8_t) v; o[2] = 0x28; _d3_put16(o + 3, 1); _d3_put16(o + 5, (uint16_t) index); ol = 7;
+            if (v == 1) { double x = value > 2147483647.0 ? 2147483647.0 : value < -2147483648.0 ? -2147483648.0 : value; _d3_put32(o + ol, (uint32_t) (int32_t) llround(x)); ol += 4; }
+            else if (v == 2) { double x = value > 32767 ? 32767 : value < -32768 ? -32768 : value; _d3_put16(o + ol, (uint16_t) (int16_t) lround(x)); ol += 2; }
+            else if (v == 3) { float f = (float) value; uint32_t u; memcpy(&u, &f, 4); _d3_put32(o + ol, u); ol += 4; }
+            else { uint64_t u; memcpy(&u, &value, 8); _d3_put32(o + ol, (uint32_t) u); _d3_put32(o + ol + 4, (uint32_t) (u >> 32)); ol += 8; }
+            o[ol++] = 0;
+        } else return -4;
+        pthread_mutex_lock(&c->mu);
+        int64_t until = _d3_now_ms() + c->timeout_ms;
+        while (!c->up && _d3_now_ms() < until) _d3_wait(c, until);
+        if (!c->up) { snprintf(c->err, sizeof(c->err), "link down (%s)", c->err[0] ? c->err : "not connected"); pthread_mutex_unlock(&c->mu); return -1; }
+        while (c->cmd_state != 0 && _d3_now_ms() < until) _d3_wait(c, until);
+        if (c->cmd_state != 0) { snprintf(c->err, sizeof(c->err), "another control is running"); pthread_mutex_unlock(&c->mu); return -1; }
+        memcpy(c->cmd_obj, o, (size_t) ol); c->cmd_len = ol; c->cmd_sbo = sbo; c->cmd_state = 1;
+        until = _d3_now_ms() + 3 * (int64_t) c->timeout_ms;
+        while (c->cmd_state != 2 && _d3_now_ms() < until) _d3_wait(c, until);
+        int64_t r = c->cmd_state == 2 ? c->cmd_result : -1;
+        int st = c->cmd_state == 2 ? c->cmd_status : -1, iin = c->cmd_iin;
+        /* Done : free ; not taken yet : withdrawn ; running : left to the thread. */
+        c->cmd_state = c->cmd_state == 3 ? 4 : 0;
+        if (r == 1) c->err[0] = 0;
+        else if (r == -2 && st > 0) snprintf(c->err, sizeof(c->err), "refused by the station : %s (status %d)", _d3_status_text(st), st);
+        else if (r == -2) snprintf(c->err, sizeof(c->err), "refused by the station : %s", (iin & 0x01) ? "function not supported" : (iin & 0x02) ? "object unknown" : (iin & 0x04) ? "parameter error" : "no echo of the control");
+        else snprintf(c->err, sizeof(c->err), "no response to the control within %d ms", c->timeout_ms);
+        if (r != 1) c->cmd_status = st;
+        pthread_mutex_unlock(&c->mu);
+        return r;
+    }
+
+    /* A point's field under the lock : 0 value, 1 flags, 2 age ms, 3 time ms. */
+    static double _d3_field(int64_t h, int64_t type, int64_t index, int f) {
+        d3_conn_t* c = _d3_get(h);
+        double r = f == 1 ? -1 : 0;
+        if (!c || index < 0) return r;
+        pthread_mutex_lock(&c->mu);
+        d3_point_t* p = _d3_slot(c->pts, _d3_key((int) type, (uint32_t) index), 0);
+        if (p && p->flags >= 0) {
+            if (f == 0) r = p->value; else if (f == 1) r = c->up ? p->flags : (p->flags | 0x04);
+            else if (f == 2) r = (double) (_d3_wall_ms() - p->rx_ms); else r = (double) p->ts_ms;
+        }
+        pthread_mutex_unlock(&c->mu);
+        return r;
+    }
+
+    /* Every point received, as JSON [{"type","index","value","flags"}]. */
+    static code_string _d3_points(int64_t h) {
+        d3_conn_t* c = _d3_get(h);
+        if (!c) return _d3_text("[]");
+        pthread_mutex_lock(&c->mu);
+        size_t cap = 64 + (size_t) c->npts * 96, o = 0;
+        char* out = (char*) GC_MALLOC_ATOMIC(cap);
+        o += (size_t) snprintf(out, cap, "[");
+        int first = 1;
+        for (int i = 0; i < D3_SLOTS && o + 100 < cap; i++) {
+            d3_point_t* p = &c->pts[i];
+            if (!p->used || p->flags < 0) continue;
+            char v[40]; if (isfinite(p->value)) snprintf(v, sizeof(v), "%.9g", p->value); else snprintf(v, sizeof(v), "null");
+            o += (size_t) snprintf(out + o, cap - o, "%s{\"type\":%u,\"index\":%u,\"value\":%s,\"flags\":%d}", first ? "" : ",", p->key >> 24, p->key & 0xFFFFFF, v, p->flags);
+            first = 0;
+        }
+        snprintf(out + o, cap - o, "]");
+        pthread_mutex_unlock(&c->mu);
+        return (code_string) out;
+    }
+
+    /* === Outstation simulator (one per process) ======================== */
+
+    typedef struct { int type; uint32_t index; double value; int flags; int cls; int command; int status; double cmd_value; int cmd_count; } d3s_point_t;
+    typedef struct { int type; uint32_t index; double value; int flags; int cls; int sent; int64_t ts; } d3s_event_t;
+    #define D3S_MAX   4096
+    #define D3S_EVT   1024
+    #define D3S_CONNS 8
+    #define D3S_OUT   2048
+    static d3s_point_t     _d3s_pts[D3S_MAX];
+    static int             _d3s_n = 0;
+    static d3s_event_t     _d3s_ev[D3S_EVT];
+    static int             _d3s_evn = 0;
+    static int             _d3s_addr = 10, _d3s_listen = -1, _d3s_restart = 1, _d3s_need_time = 1, _d3s_unsol = 0, _d3s_overflow = 0;
+    static int             _d3s_inflight = 0, _d3s_inflight_seq = 0, _d3s_inflight_uns = 0, _d3s_useq = 0;
+    static int64_t         _d3s_inflight_at = 0, _d3s_cmds = 0;
+    static uint8_t         _d3s_sel[64]; static int _d3s_sel_n = 0; static int64_t _d3s_sel_at = 0;
+    static pthread_mutex_t _d3s_mu = PTHREAD_MUTEX_INITIALIZER;
+    static char            _d3s_err[200];
+    typedef struct { int fd; int master; uint8_t tseq; d3_rx_t rx; } d3s_conn_t;
+    static d3s_conn_t      _d3s_conns[D3S_CONNS];
+
+    static int _d3s_class_of(int type) { return type == 30 || type == 40 ? 2 : type == 20 || type == 21 ? 3 : 1; }
+    static int _d3s_static_type(int t) { return t == 1 || t == 3 || t == 10 || t == 20 || t == 21 || t == 30 || t == 40; }
+
+    static d3s_point_t* _d3s_find(int type, uint32_t index, int command) {
+        for (int i = 0; i < _d3s_n; i++) if (_d3s_pts[i].type == type && _d3s_pts[i].index == index && _d3s_pts[i].command == command) return &_d3s_pts[i];
+        return 0;
+    }
+
+    /* An object of a point : static (1/2, 3/2, 10/2, 20/1, 21/1, 30/5,
+     * 40/3) or event with its time (2/2, 4/2, 11/2, 22/5, 23/5, 32/7, 42/7). */
+    static int _d3s_obj(uint8_t* e, int type, double value, int flags, int event, int64_t ts) {
+        int n = 0;
+        switch (type) {
+            case 1: case 10: e[0] = (uint8_t) ((flags & 0x7F) | (value != 0 ? 0x80 : 0)); n = 1; break;
+            case 3: e[0] = (uint8_t) ((flags & 0x3F) | (((int) value & 3) << 6)); n = 1; break;
+            case 20: case 21: e[0] = (uint8_t) flags; _d3_put32(e + 1, (uint32_t) (int64_t) llround(value)); n = 5; break;
+            case 30: case 40: { float f = (float) value; uint32_t u; memcpy(&u, &f, 4); e[0] = (uint8_t) flags; _d3_put32(e + 1, u); n = 5; break; }
+            default: return 0;
+        }
+        if (event) { _d3_put48(e + n, ts); n += 6; }
+        return n;
+    }
+    static int _d3s_gv(int type, int event, int* v) {
+        switch (type) {
+            case 1:  *v = event ? 2 : 2; return event ? 2 : 1;
+            case 3:  *v = 2; return event ? 4 : 3;
+            case 10: *v = 2; return event ? 11 : 10;
+            case 20: *v = event ? 5 : 1; return event ? 22 : 20;
+            case 21: *v = event ? 5 : 1; return event ? 23 : 21;
+            case 30: *v = event ? 7 : 5; return event ? 32 : 30;
+            case 40: *v = event ? 7 : 3; return event ? 42 : 40;
+        }
+        return 0;
+    }
+
+    static int _d3s_pending(int mask) {
+        int n = 0;
+        for (int i = 0; i < _d3s_evn; i++) if (!_d3s_ev[i].sent && (mask & (1 << _d3s_ev[i].cls))) n++;
+        return n;
+    }
+    static int _d3s_iin1(void) {
+        int b = 0;
+        for (int i = 0; i < _d3s_evn; i++) if (!_d3s_ev[i].sent) b |= 1 << _d3s_ev[i].cls;
+        return (_d3s_restart ? 0x80 : 0) | (_d3s_need_time ? 0x10 : 0) | (b & 0x0E);
+    }
+
+    /* Events of the classes in `mask` (bits 1, 2, 3), oldest first, one
+     * header per run of the same type (qualifier 0x28) ; marked sent. */
+    static int _d3s_put_events(uint8_t* o, int cap, int mask) {
+        int len = 0, i = 0;
+        while (i < _d3s_evn) {
+            d3s_event_t* e = &_d3s_ev[i];
+            if (e->sent || !(mask & (1 << e->cls))) { i++; continue; }
+            int v = 0, g = _d3s_gv(e->type, 1, &v);
+            if (len + 5 + 2 + 12 > cap) break;
+            int h = len; o[len++] = (uint8_t) g; o[len++] = (uint8_t) v; o[len++] = 0x28; len += 2;
+            int count = 0;
+            while (i < _d3s_evn) {
+                d3s_event_t* x = &_d3s_ev[i];
+                if (x->sent || !(mask & (1 << x->cls))) { i++; continue; }
+                if (x->type != e->type || len + 2 + 12 > cap) break;
+                _d3_put16(o + len, (uint16_t) x->index); len += 2;
+                len += _d3s_obj(o + len, x->type, x->value, x->flags, 1, x->ts);
+                x->sent = 1; count++; i++;
+            }
+            _d3_put16(o + h + 3, (uint16_t) count);
+            if (count == 0) { len = h; break; }
+        }
+        return len;
+    }
+
+    static int _d3s_cmp_idx(const void* a, const void* b) {
+        const d3s_point_t* x = *(const d3s_point_t* const*) a; const d3s_point_t* y = *(const d3s_point_t* const*) b;
+        return x->index < y->index ? -1 : x->index > y->index;
+    }
+
+    /* The static values of one type (0 : all), in runs of indexes (qualifier 0x01). */
+    static int _d3s_put_static(uint8_t* o, int cap, int only) {
+        static const int order[] = {1, 3, 10, 20, 21, 30, 40};
+        static d3s_point_t* list[D3S_MAX];
+        int len = 0;
+        for (int t = 0; t < 7; t++) {
+            int type = order[t];
+            if (only && only != type) continue;
+            int m = 0;
+            for (int i = 0; i < _d3s_n; i++) if (!_d3s_pts[i].command && _d3s_pts[i].type == type) list[m++] = &_d3s_pts[i];
+            if (!m) continue;
+            qsort(list, (size_t) m, sizeof(list[0]), _d3s_cmp_idx);
+            int v = 0, g = _d3s_gv(type, 0, &v);
+            for (int a = 0; a < m;) {
+                int b = a;
+                while (b + 1 < m && list[b + 1]->index == list[b]->index + 1) b++;
+                if (len + 7 + 6 > cap) return len;
+                int h = len;
+                o[len++] = (uint8_t) g; o[len++] = (uint8_t) v; o[len++] = 0x01;
+                _d3_put16(o + len, (uint16_t) list[a]->index); len += 4;
+                int k = a;
+                for (; k <= b && len + 6 <= cap; k++) len += _d3s_obj(o + len, type, list[k]->value, list[k]->flags, 0, 0);
+                _d3_put16(o + h + 5, (uint16_t) list[k - 1]->index);
+                a = k;
+            }
+        }
+        return len;
+    }
+
+    /* A control object : its status, executed when `run`. */
+    static int _d3s_control(int g, int v, uint32_t index, const uint8_t* e, int run) {
+        d3s_point_t* p = _d3s_find(g, index, 1);
+        if (!p) return 4;
+        if (p->status) return p->status;
+        double val = 0;
+        if (g == 12) {
+            int code = e[0], tcc = code >> 6, op = code & 0x0F;
+            if (tcc == 1) val = 1; else if (tcc == 2) val = 0;
+            else if (op == 1 || op == 3) val = 1; else if (op == 2 || op == 4) val = 0;
+            else return 4;
+        } else {
+            if (v == 1) val = (int32_t) _d3_get32(e); else if (v == 2) val = (int16_t) _d3_get16(e);
+            else if (v == 3) val = _d3_f32(e); else val = _d3_f64(e);
+        }
+        if (run) { p->cmd_value = val; p->cmd_count++; _d3s_cmds++; }
+        return 0;
+    }
+
+    /* Controls of a request (12/1, 41/1-4 ; qualifier 0x17 or 0x28), echoed
+     * with their status into o. `mode` : 3 select, 4 operate, 5 / 6 direct. */
+    static int _d3s_controls(const uint8_t* p, int n, uint8_t* o, int mode, int* iin2) {
+        if (n > 60) { *iin2 |= 0x04; return 0; }
+        int match = mode == 4 && _d3s_sel_n == n && memcmp(_d3s_sel, p, (size_t) n) == 0 && _d3_now_ms() - _d3s_sel_at < 5000;
+        memcpy(o, p, (size_t) n);
+        int off = 0;
+        while (off + 3 <= n) {
+            int g = p[off], v = p[off + 1], q = p[off + 2], ps, count;
+            off += 3;
+            int sz = _d3_objsize(g, v);
+            if ((g != 12 && g != 41) || sz <= 0) { *iin2 |= 0x02; return off - 3; }
+            if (q == 0x17) { if (off + 1 > n) break; count = p[off]; off += 1; ps = 1; }
+            else if (q == 0x28) { if (off + 2 > n) break; count = _d3_get16(p + off); off += 2; ps = 2; }
+            else { *iin2 |= 0x04; return off - 3; }
+            for (int i = 0; i < count; i++) {
+                if (off + ps + sz > n) { *iin2 |= 0x04; return off; }
+                uint32_t idx = _d3_getn(p + off, ps); off += ps;
+                int st;
+                if (mode == 4 && !match) st = 2;
+                else st = _d3s_control(g, v, idx, p + off, mode != 3);
+                o[off + sz - 1] = (uint8_t) st;
+                off += sz;
+            }
+        }
+        if (mode == 3) { memcpy(_d3s_sel, p, (size_t) n); _d3s_sel_n = n; _d3s_sel_at = _d3_now_ms(); }
+        if (mode == 4) _d3s_sel_n = 0;
+        return n;
+    }
+
+    static void _d3s_send(d3s_conn_t* s, const uint8_t* a, int n) {
+        _d3_send_apdu(s->fd, 0x40 | 4, s->master, _d3s_addr, &s->tseq, a, n);
+    }
+
+    /* A request fragment ; the caller holds the lock. */
+    static void _d3s_apdu(d3s_conn_t* s, const uint8_t* p, int n) {
+        if (n < 2) return;
+        int ac = p[0], fc = p[1], seq = ac & 0x0F;
+        if (fc == 0) {
+            if (_d3s_inflight && seq == _d3s_inflight_seq && ((ac & 0x10) != 0) == _d3s_inflight_uns) {
+                int k = 0;
+                for (int i = 0; i < _d3s_evn; i++) if (!_d3s_ev[i].sent) _d3s_ev[k++] = _d3s_ev[i];
+                _d3s_evn = k; _d3s_inflight = 0;
+            }
+            return;
+        }
+        static uint8_t r[D3S_OUT];
+        int rl = 4, iin2 = 0, con = 0;
+        const uint8_t* q = p + 2; int qn = n - 2;
+        switch (fc) {
+            case 1: {
+                int mask = 0, all = 0, only[8], no = 0, off = 0;
+                while (off + 3 <= qn) {
+                    int g = q[off], v = q[off + 1], qu = q[off + 2]; off += 3;
+                    if (qu == 0x07) off += 1; else if (qu == 0x08) off += 2; else if (qu != 0x06) { iin2 |= 0x04; break; }
+                    if (g == 60 && v == 1) all = 1;
+                    else if (g == 60 && v >= 2 && v <= 4) mask |= 1 << (v - 1);
+                    else if (_d3s_static_type(g) && no < 8) only[no++] = g;
+                    else iin2 |= 0x02;
+                }
+                if (mask && !_d3s_inflight) {
+                    int el = _d3s_put_events(r + rl, D3S_OUT - rl - 64, mask);
+                    if (el > 0) { rl += el; con = 1; }
+                }
+                if (all) rl += _d3s_put_static(r + rl, D3S_OUT - rl, 0);
+                for (int i = 0; i < no; i++) rl += _d3s_put_static(r + rl, D3S_OUT - rl, only[i]);
+                break;
+            }
+            case 2: {
+                int off = 0;
+                while (off + 3 <= qn) {
+                    int g = q[off], v = q[off + 1], qu = q[off + 2];
+                    if (g == 80 && v == 1 && qu == 0x00 && off + 6 <= qn) { if (q[off + 3] <= 7 && q[off + 4] >= 7 && !(q[off + 5] & (1 << (7 - q[off + 3])))) _d3s_restart = 0; off += 6; }
+                    else if (g == 50 && (v == 1 || v == 3) && qu == 0x07 && off + 10 <= qn) { _d3s_need_time = 0; off += 10; }
+                    else { iin2 |= 0x02; break; }
+                }
+                break;
+            }
+            case 3: case 4: case 5: case 6:
+                rl += _d3s_controls(q, qn, r + rl, fc, &iin2);
+                if (fc == 6) return;
+                break;
+            case 20: case 21: {
+                int off = 0;
+                while (off + 3 <= qn) {
+                    int g = q[off], v = q[off + 1]; off += 3;
+                    if (g == 60 && v >= 2 && v <= 4) { if (fc == 20) _d3s_unsol |= 1 << (v - 1); else _d3s_unsol &= ~(1 << (v - 1)); }
+                    else iin2 |= 0x02;
+                }
+                break;
+            }
+            case 23: r[rl++] = 52; r[rl++] = 2; r[rl++] = 0x07; r[rl++] = 1; _d3_put16(r + rl, 0); rl += 2; break;
+            case 24: break;
+            default: iin2 |= 0x01; break;
+        }
+        if (con) { _d3s_inflight = 1; _d3s_inflight_seq = seq; _d3s_inflight_uns = 0; _d3s_inflight_at = _d3_now_ms(); }
+        r[0] = (uint8_t) (0xC0 | (con ? 0x20 : 0) | seq); r[1] = 129;
+        r[2] = (uint8_t) _d3s_iin1(); r[3] = (uint8_t) (iin2 | (_d3s_overflow ? 0x08 : 0));
+        if (con) _d3s_overflow = 0;
+        _d3s_send(s, r, rl);
+    }
+
+    /* Unsolicited events, when the master enabled their class ; the
+     * caller holds the lock. */
+    static void _d3s_unsolicited(d3s_conn_t* s) {
+        if (_d3s_inflight && _d3_now_ms() - _d3s_inflight_at > 5000) {
+            for (int i = 0; i < _d3s_evn; i++) _d3s_ev[i].sent = 0;
+            _d3s_inflight = 0;
+        }
+        if (_d3s_inflight || !_d3s_unsol || s->master < 0 || !_d3s_pending(_d3s_unsol)) return;
+        static uint8_t r[D3S_OUT];
+        int rl = 4 + _d3s_put_events(r + 4, D3S_OUT - 68, _d3s_unsol);
+        int seq = _d3s_useq; _d3s_useq = (_d3s_useq + 1) & 0x0F;
+        r[0] = (uint8_t) (0xF0 | seq); r[1] = 130;
+        r[2] = (uint8_t) _d3s_iin1(); r[3] = (uint8_t) (_d3s_overflow ? 0x08 : 0);
+        _d3s_inflight = 1; _d3s_inflight_seq = seq; _d3s_inflight_uns = 1; _d3s_inflight_at = _d3_now_ms();
+        _d3s_send(s, r, rl);
+    }
+
+    static void* _d3s_conn_thread(void* arg) {
+        d3s_conn_t* s = (d3s_conn_t*) arg;
+        uint8_t d[260]; int ctrl, dest, src, n;
+        for (;;) {
+            int p = _d3_poll(s->fd, 0, 50);
+            if (p < 0) break;
+            if (p > 0) {
+                int r = _d3_link_read(s->fd, &ctrl, &dest, &src, d, &n, _d3_now_ms() + 2000);
+                if (r <= 0) break;
+                if (dest != _d3s_addr && dest < 0xFFFD) continue;
+                pthread_mutex_lock(&_d3s_mu);
+                s->master = src;
+                if (_d3_link_in(s->fd, 0, _d3s_addr, src, ctrl, n) && _d3_rx_segment(&s->rx, d, n)) _d3s_apdu(s, s->rx.buf, s->rx.n);
+                pthread_mutex_unlock(&_d3s_mu);
+            }
+            pthread_mutex_lock(&_d3s_mu);
+            _d3s_unsolicited(s);
+            pthread_mutex_unlock(&_d3s_mu);
+        }
+        pthread_mutex_lock(&_d3s_mu);
+        _d3_close(s->fd); s->fd = -1;
+        if (_d3s_inflight) { for (int i = 0; i < _d3s_evn; i++) _d3s_ev[i].sent = 0; _d3s_inflight = 0; }
+        pthread_mutex_unlock(&_d3s_mu);
+        return 0;
+    }
+
+    static void* _d3s_accept_thread(void* arg) {
+        (void) arg;
+        for (;;) {
+            int c = _d3_accept(_d3s_listen);
+            if (c < 0) continue;
+            _d3_nodelay(c);
+            pthread_mutex_lock(&_d3s_mu);
+            d3s_conn_t* s = 0;
+            for (int i = 0; i < D3S_CONNS; i++) if (_d3s_conns[i].fd < 0) { s = &_d3s_conns[i]; break; }
+            if (s) { memset(s, 0, sizeof(*s)); s->fd = c; s->master = -1; }
+            pthread_mutex_unlock(&_d3s_mu);
+            if (!s) { _d3_close(c); continue; }
+            pthread_t th;
+            if (pthread_create(&th, NULL, _d3s_conn_thread, s) != 0) { _d3_close(c); s->fd = -1; continue; }
+            pthread_detach(th);
+        }
+        return 0;
+    }
+
+    static int _d3s_start(const char* host, int64_t port, int64_t address) {
+        if (_d3s_listen >= 0) { snprintf(_d3s_err, sizeof(_d3s_err), "already started"); return 0; }
+        struct sockaddr_in a;
+        if (!_d3_addr(host, (int) port, &a) || address < 0 || address > 65519) { snprintf(_d3s_err, sizeof(_d3s_err), "host must be an IPv4 address, address 0 to 65519"); return 0; }
+        int fd = _d3_socket();
+        if (fd < 0 || _d3_bind_listen(fd, &a) != 0) { if (fd >= 0) _d3_close(fd); snprintf(_d3s_err, sizeof(_d3s_err), "cannot listen on %s:%lld", host, (long long) port); return 0; }
+        for (int i = 0; i < D3S_CONNS; i++) _d3s_conns[i].fd = -1;
+        _d3s_listen = fd; _d3s_addr = (int) address;
+        pthread_t th;
+        if (pthread_create(&th, NULL, _d3s_accept_thread, NULL) != 0) { _d3_close(fd); _d3s_listen = -1; return 0; }
+        pthread_detach(th);
+        _d3s_err[0] = 0;
+        return 1;
+    }
+
+    /* A point (created on first use) ; a change of value or flags makes
+     * an event of its class (1 binaries, 2 analogs, 3 counters). */
+    static void _d3s_set(int64_t type, int64_t index, double value, int64_t flags) {
+        if (!_d3s_static_type((int) type) || index < 0 || index > 65535) return;
+        pthread_mutex_lock(&_d3s_mu);
+        d3s_point_t* p = _d3s_find((int) type, (uint32_t) index, 0);
+        if (!p && _d3s_n < D3S_MAX) {
+            p = &_d3s_pts[_d3s_n++]; memset(p, 0, sizeof(*p));
+            p->type = (int) type; p->index = (uint32_t) index; p->value = value; p->flags = (int) flags; p->cls = _d3s_class_of((int) type);
+        } else if (p && (p->value != value || p->flags != (int) flags)) {
+            p->value = value; p->flags = (int) flags;
+            if (_d3s_evn == D3S_EVT) { memmove(_d3s_ev, _d3s_ev + 1, sizeof(_d3s_ev[0]) * (D3S_EVT - 1)); _d3s_evn--; _d3s_overflow = 1; }
+            d3s_event_t* e = &_d3s_ev[_d3s_evn++];
+            e->type = (int) type; e->index = (uint32_t) index; e->value = value; e->flags = (int) flags; e->cls = p->cls; e->sent = 0; e->ts = _d3_wall_ms();
+        }
+        pthread_mutex_unlock(&_d3s_mu);
+    }
+}
+
+public class Dnp3 {
+
+    // ── Master ──────────────────────────────────────────────────
+
+    // A link to an outstation : IPv4 address, port (20000), the
+    // outstation's address, the master's own, timeout of a response in ms.
+    // A thread keeps it (polls, unsolicited, reconnection). -1 for a bad
+    // address or 32 links open.
+    public static int Connect(host: string, port: int, station: int, master: int, timeoutMs: int) {
+        var h: int = -1
+        @c { h = _d3_open((const char*) host, port, station, master, timeoutMs); }
+        return h
+    }
+
+    public static void Close(h: int) {
+        @c { _d3_close_handle(h); }
+    }
+
+    // Event poll period (class 1, 2, 3 ; 0 : none), integrity poll period
+    // (class 0123 ; 0 : only on connection, restart and overflow), and
+    // whether unsolicited reporting is enabled. Defaults : 1000, 3600000, true.
+    public static void SetPolling(h: int, eventMs: int, integrityMs: int, unsolicited: bool) {
+        @c {
+            d3_conn_t* c = _d3_get(h);
+            if (c) {
+                pthread_mutex_lock(&c->mu);
+                c->event_ms = eventMs < 0 ? 0 : eventMs; c->integrity_ms = integrityMs < 0 ? 0 : integrityMs;
+                c->unsol = unsolicited ? 1 : 0; c->unsol_done = 0;
+                if (c->integrity_ms > 0) c->next_integrity = _d3_now_ms() + c->integrity_ms;
+                pthread_mutex_unlock(&c->mu);
+            }
+        }
+    }
+
+    // The link answers : the last integrity poll succeeded and no request
+    // has gone unanswered three times since.
+    public static bool IsUp(h: int) {
+        var ok: bool = false
+        @c { d3_conn_t* c = _d3_get(h); if (c) { pthread_mutex_lock(&c->mu); ok = c->up != 0; pthread_mutex_unlock(&c->mu); } }
+        return ok
+    }
+
+    public static string LastError(h: int) {
+        var s: string = ""
+        @c { d3_conn_t* c = _d3_get(h); if (c) { pthread_mutex_lock(&c->mu); s = _d3_text(c->err); pthread_mutex_unlock(&c->mu); } else s = _d3_text("no such handle"); }
+        return s
+    }
+
+    // An integrity poll now, waited for : the count of values it brought,
+    // or -1 (none within timeoutMs).
+    public static int Integrity(h: int, timeoutMs: int) {
+        var n: int = 0
+        @c { n = _d3_integrity_now(h, timeoutMs); }
+        return n
+    }
+
+    // The last internal indications : IIN1 << 8 | IIN2 (0x8000 restart,
+    // 0x4000 device trouble, 0x2000 local control, 0x1000 needs time ;
+    // 0x0008 event buffer overflow, 0x0004 parameter error, 0x0002 object
+    // unknown, 0x0001 function not supported).
+    public static int Iin(h: int) {
+        var n: int = 0
+        @c { d3_conn_t* c = _d3_get(h); if (c) { pthread_mutex_lock(&c->mu); n = c->iin; pthread_mutex_unlock(&c->mu); } }
+        return n
+    }
+
+    // The latest value of a point : type (1, 3, 10, 20, 21, 30, 40) and
+    // index. A binary reads 0 / 1, a double-bit 0 intermediate, 1 off, 2
+    // on, 3 indeterminate.
+    public static float Value(h: int, type: int, index: int) {
+        var v: float = 0.0
+        @c { v = _d3_field(h, type, index, 0); }
+        return v
+    }
+
+    // Its flags : -1 never received ; else 0x01 ONLINE, 0x02 RESTART, 0x04
+    // COMM_LOST (also set while the link is down), 0x08 REMOTE_FORCED,
+    // 0x10 LOCAL_FORCED, 0x20 over-range (analog) / chatter (binary) /
+    // rollover (counter), 0x40 reference error (analog) / discontinuity
+    // (counter). 1 is a good value.
+    public static int Flags(h: int, type: int, index: int) {
+        var q: int = -1
+        @c { q = (int64_t) _d3_field(h, type, index, 1); }
+        return q
+    }
+
+    // Milliseconds since it was last received.
+    public static int Age(h: int, type: int, index: int) {
+        var a: int = 0
+        @c { a = (int64_t) _d3_field(h, type, index, 2); }
+        return a
+    }
+
+    // Its time (Unix ms, UTC) : the outstation's time of the event, or its arrival.
+    public static int Time(h: int, type: int, index: int) {
+        var t: int = 0
+        @c { t = (int64_t) _d3_field(h, type, index, 3); }
+        return t
+    }
+
+    // Every point received, as JSON [{type, index, value, flags}].
+    public static string Points(h: int) {
+        var s: string = ""
+        @c { s = _d3_points(h); }
+        return s
+    }
+
+    // A control, its response awaited : kind 1 latch (value 0 off / 1 on),
+    // 2 pulse (off / on), 3 trip / close, 41 analog output int32, 42 int16,
+    // 43 float, 44 double ; sbo : select then operate, else direct operate.
+    // 1 done, -2 refused (LastError gives the outstation's status in words,
+    // CommandStatus its code), -1 no response, -4 bad argument.
+    public static int Command(h: int, index: int, kind: int, value: float, sbo: bool) {
+        var n: int = 0
+        @c { n = _d3_command(h, index, kind, value, sbo ? 1 : 0); }
+        return n
+    }
+
+    // The status of the last control refused (0 success, 4 not supported,
+    // 7 local...), -1 when there was no echo.
+    public static int CommandStatus(h: int) {
+        var n: int = 0
+        @c { d3_conn_t* c = _d3_get(h); if (c) { pthread_mutex_lock(&c->mu); n = c->cmd_status; pthread_mutex_unlock(&c->mu); } }
+        return n
+    }
+
+    // ── Outstation simulator (one per process) ────────────────────
+
+    public static bool ServerStart(host: string, port: int, address: int) {
+        var ok: bool = false
+        @c { ok = _d3s_start((const char*) host, port, address) != 0; }
+        return ok
+    }
+
+    public static string ServerLastError() {
+        var s: string = ""
+        @c { s = _d3_text(_d3s_err); }
+        return s
+    }
+
+    // A point (created on first use) : type 1, 3, 10, 20, 21, 30, 40,
+    // index, value, flags (1 : ONLINE) ; a change makes an event (class 1
+    // binaries, 2 analogs, 3 counters), reported when polled, or
+    // unsolicited when the master enabled it.
+    public static void ServerSet(type: int, index: int, value: float, flags: int) {
+        @c { _d3s_set(type, index, value, flags); }
+    }
+
+    // A control point the outstation accepts : kind 12 (binary, CROB) or
+    // 41 (analog output), index. Any other control gets status 4.
+    public static void ServerAddCommand(kind: int, index: int) {
+        @c {
+            pthread_mutex_lock(&_d3s_mu);
+            if ((kind == 12 || kind == 41) && index >= 0 && !_d3s_find((int) kind, (uint32_t) index, 1) && _d3s_n < D3S_MAX) {
+                d3s_point_t* p = &_d3s_pts[_d3s_n++]; memset(p, 0, sizeof(*p));
+                p->type = (int) kind; p->index = (uint32_t) index; p->command = 1; p->cmd_value = NAN;   /* never commanded */
+            }
+            pthread_mutex_unlock(&_d3s_mu);
+        }
+    }
+
+    // Controls on a point answered with this status (7 : local, 9 : not
+    // authorized...) ; 0 accepts them again.
+    public static void ServerRefuse(kind: int, index: int, status: int) {
+        @c {
+            pthread_mutex_lock(&_d3s_mu);
+            d3s_point_t* p = _d3s_find((int) kind, (uint32_t) index, 1);
+            if (p) p->status = (int) status;
+            pthread_mutex_unlock(&_d3s_mu);
+        }
+    }
+
+    // The last value commanded on a control point (NaN : never ; a binary
+    // reads 1 for on / close, 0 for off / trip).
+    public static float ServerGet(kind: int, index: int) {
+        var v: float = 0.0
+        @c { pthread_mutex_lock(&_d3s_mu); d3s_point_t* p = _d3s_find((int) kind, (uint32_t) index, 1); v = p ? p->cmd_value : NAN; pthread_mutex_unlock(&_d3s_mu); }
+        return v
+    }
+
+    // Controls executed so far.
+    public static int ServerCommandCount() {
+        var n: int = 0
+        @c { pthread_mutex_lock(&_d3s_mu); n = _d3s_cmds; pthread_mutex_unlock(&_d3s_mu); }
+        return n
+    }
+
+    // Events not yet confirmed by the master.
+    public static int ServerPendingEvents() {
+        var n: int = 0
+        @c { pthread_mutex_lock(&_d3s_mu); n = _d3s_evn; pthread_mutex_unlock(&_d3s_mu); }
+        return n
+    }
+
+    // The outstation's restart bit (IIN1.7) is still set : the master has not cleared it.
+    public static bool ServerRestartPending() {
+        var b: bool = false
+        @c { pthread_mutex_lock(&_d3s_mu); b = _d3s_restart != 0; pthread_mutex_unlock(&_d3s_mu); }
+        return b
+    }
+
+    // The master has set the outstation's clock (IIN1.4 cleared).
+    public static bool ServerTimeSet() {
+        var b: bool = false
+        @c { pthread_mutex_lock(&_d3s_mu); b = _d3s_need_time == 0; pthread_mutex_unlock(&_d3s_mu); }
+        return b
+    }
+}
