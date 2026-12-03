@@ -1132,12 +1132,19 @@ import Amalgame.String
                     else if (_d3s_static_type(g) && no < 8) only[no++] = g;
                     else iin2 |= 0x02;
                 }
+                /* One fragment : the static values first (every one is due),
+                 * the events in the room left, oldest first ; the others
+                 * stay for the next polls (IIN says so). In the response the
+                 * events come before the static values (the current value wins). */
+                static uint8_t st[D3S_OUT];
+                int sl = 0;
+                if (all) sl += _d3s_put_static(st + sl, D3S_OUT - 4 - sl, 0);
+                for (int i = 0; i < no; i++) sl += _d3s_put_static(st + sl, D3S_OUT - 4 - sl, only[i]);
                 if (mask && !_d3s_inflight) {
-                    int el = _d3s_put_events(r + rl, D3S_OUT - rl - 64, mask);
+                    int el = _d3s_put_events(r + rl, D3S_OUT - rl - sl, mask);
                     if (el > 0) { rl += el; con = 1; }
                 }
-                if (all) rl += _d3s_put_static(r + rl, D3S_OUT - rl, 0);
-                for (int i = 0; i < no; i++) rl += _d3s_put_static(r + rl, D3S_OUT - rl, only[i]);
+                memcpy(r + rl, st, (size_t) sl); rl += sl;
                 break;
             }
             case 2: {

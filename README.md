@@ -103,7 +103,7 @@ The simulator answers :
 
 ## Tests
 
-- `tests/dnp3_smoke.am` : 36 checks, on Linux and Windows 11.
+- `tests/dnp3_smoke.am` : 38 checks, on Linux and Windows 11.
 - `tests/interop.sh` : 67 checks against **opendnp3** (Apache 2.0), in both directions. opendnp3 is built from its sources by the test (`OPENDNP3`), used by the tests only, never distributed nor linked into the package.
 
 ## Licence

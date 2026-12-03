@@ -39,6 +39,8 @@ WORK="$(mktemp -d)"
 [ -n "${KEEP:-}" ] || trap 'rm -rf "$WORK" "$DEV_DIR"' EXIT
 [ -n "${KEEP:-}" ] && echo "work dir : $WORK"
 cd "$WORK"
+# Windows : amc.exe keeps its compiled facade in <drive>:\tmp ; drop it too.
+if [ -n "${MSYSTEM:-}" ]; then rm -rf "/${PWD:1:1}/tmp/amc-pkg-Dnp3"*; fi
 
 : > amalgame.toml
 
